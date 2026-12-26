@@ -74,6 +74,7 @@ export function ModuleView(props: ModuleViewProps) {
         academicYear={props.academicYear}
         isRealUser={props.isRealUser}
         userStaff={props.userStaff}
+        token={props.token}
       />
     )
   }

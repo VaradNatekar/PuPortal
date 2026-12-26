@@ -24,19 +24,34 @@ import {
 import type { RecordType } from './accreditation-dictionary'
 import { FieldDictionary } from './accreditation-dictionary'
 import { shared } from '@/lib/modules'
-import { DEMO_RECORDS } from '@/lib/mock-demo-data'
-import type { RecordDetail } from '@/lib/accreditation-api'
+import { DEMO_DIRECTORY, DEMO_RECORDS } from '@/lib/mock-demo-data'
+import {
+  api,
+  apiResponse,
+  downloadFile,
+  errorMessage,
+  type Directory,
+  type RecordDetail,
+  type RecordRow,
+  type StaffProfile,
+} from '@/lib/accreditation-api'
 
 interface ScholarshipModuleViewProps {
   record: RecordType
   categoryName?: string
   academicYear?: string
   isRealUser?: boolean
-  userStaff?: {
-    school_id?: number | null
-    department_id?: number | null
-  } | null
+  userStaff?: StaffProfile | null
+  token?: string
 }
+
+const ALLOWED_EVIDENCE_TYPES = new Set([
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'text/plain',
+])
+const MAX_EVIDENCE_BYTES = 3145728
 
 interface ScholarshipUiMeta {
   gender_required?: string
@@ -128,6 +143,27 @@ function formatDetailValue(val: unknown): string {
   return String(val)
 }
 
+async function fileToBase64(file: File): Promise<string> {
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  const segments: string[] = []
+  for (let index = 0; index < bytes.length; index += 16384) {
+    segments.push(String.fromCharCode(...bytes.subarray(index, index + 16384)))
+  }
+  return btoa(segments.join(''))
+}
+
+function resolveEvidenceMimeType(file: File): string {
+  if (file.type && ALLOWED_EVIDENCE_TYPES.has(file.type)) {
+    return file.type
+  }
+  const lower = file.name.toLowerCase()
+  if (lower.endsWith('.pdf')) return 'application/pdf'
+  if (lower.endsWith('.png')) return 'image/png'
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg'
+  if (lower.endsWith('.txt')) return 'text/plain'
+  return file.type
+}
+
 function loadDemoScholarshipState(): { records: RecordDetail[]; deletedIds: string[] } {
   const baseDemo = DEMO_RECORDS.filter((r) => r.type_id === 6)
   if (typeof window === 'undefined') {
@@ -209,12 +245,19 @@ export function ScholarshipModuleView({
   academicYear = 'AY 2025-26 (Current)',
   isRealUser = false,
   userStaff,
+  token = '',
 }: ScholarshipModuleViewProps) {
   const [activeTab, setActiveTab] = useState<'records' | 'schema'>('records')
   const [searchTerm, setSearchTerm] = useState('')
   const [statusFilter, setStatusFilter] = useState<'All' | 'Verified' | 'Submitted' | 'Draft' | 'Rejected'>('All')
 
   const [moduleRecords, setModuleRecords] = useState<RecordDetail[]>([])
+  const [directory, setDirectory] = useState<Directory>(DEMO_DIRECTORY)
+  const [selectedDepartmentId, setSelectedDepartmentId] = useState<number>(0)
+  const [selectedProgrammeId, setSelectedProgrammeId] = useState<string>('')
+  const [isLoadingRecords, setIsLoadingRecords] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [isSubmitting, setIsSubmitting] = useState(false)
   const [uiMetaMap, setUiMetaMap] = useState<Record<string, ScholarshipUiMeta>>({})
   const deletedDemoIdsRef = useRef<string[]>([])
   const [selectedRecord, setSelectedRecord] = useState<RecordDetail | null>(null)
@@ -222,13 +265,81 @@ export function ScholarshipModuleView({
   const [formError, setFormError] = useState<string | null>(null)
   const [toastMessage, setToastMessage] = useState<string | null>(null)
 
+  const effectiveToken =
+    token || (typeof window !== 'undefined' ? localStorage.getItem('accredify_token') || '' : '')
+  const effectiveIsRealUser = Boolean(
+    isRealUser || (effectiveToken && !effectiveToken.startsWith('demo-'))
+  )
+
+  const getDefaultDepartmentId = (dir: Directory): number => {
+    if (userStaff?.department_id && dir.departments.some((d) => d.id === userStaff.department_id)) {
+      return userStaff.department_id
+    }
+    if (userStaff?.school_id) {
+      const schoolDept = dir.departments.find((d) => d.school_id === userStaff.school_id)
+      if (schoolDept) return schoolDept.id
+    }
+    return dir.departments[0]?.id || 0
+  }
+
+  const syncMasterDefaults = (dir: Directory) => {
+    const deptId = getDefaultDepartmentId(dir)
+    setSelectedDepartmentId(deptId)
+    const firstProg = dir.programmes.find((p) => p.department_id === deptId)
+    setSelectedProgrammeId(firstProg ? String(firstProg.id) : '')
+  }
+
+  const loadRealScholarshipRecords = async (authToken: string) => {
+    if (!authToken) return
+    setIsLoadingRecords(true)
+    setLoadError(null)
+    try {
+      const dirData = await api<Directory>('/api/directory', authToken)
+      setDirectory(dirData)
+
+      const listData = await api<{ items: RecordRow[]; has_more: boolean }>(
+        '/api/records?type_id=6&limit=100',
+        authToken
+      )
+
+      const detailedRecords = await Promise.all(
+        listData.items.map(async (item) => {
+          const detail = await api<RecordDetail>(`/api/records/${item.id}`, authToken)
+          const matchedProg =
+            detail.programme_id !== null && detail.programme_id !== undefined
+              ? dirData.programmes.find((p) => p.id === detail.programme_id)?.name
+              : undefined
+          const matchedSchool = dirData.schools.find((s) => s.id === detail.school_id)?.name
+          const matchedDept = dirData.departments.find((d) => d.id === detail.department_id)?.name
+          const matchedYear = dirData.years.find((y) => y.id === detail.academic_year_id)?.label
+
+          return {
+            ...detail,
+            school: item.school || detail.school || matchedSchool,
+            department: item.department || detail.department || matchedDept,
+            academic_year: item.academic_year || detail.academic_year || matchedYear,
+            programme: detail.programme || matchedProg,
+          }
+        })
+      )
+
+      setModuleRecords(detailedRecords)
+      setSelectedRecord((prev) =>
+        prev ? detailedRecords.find((r) => r.id === prev.id) || null : null
+      )
+    } catch (err) {
+      setLoadError(errorMessage(err))
+    } finally {
+      setIsLoadingRecords(false)
+    }
+  }
+
   useEffect(() => {
-    if (isRealUser) {
-      try {
-        const stored = typeof window !== 'undefined' ? localStorage.getItem('pu_real_records') : null
-        const list: RecordDetail[] = stored ? JSON.parse(stored) : []
-        setModuleRecords(list.filter((r) => r.type_id === 6))
-      } catch {
+    if (effectiveIsRealUser) {
+      deletedDemoIdsRef.current = []
+      if (effectiveToken) {
+        void loadRealScholarshipRecords(effectiveToken)
+      } else {
         setModuleRecords([])
       }
       try {
@@ -237,47 +348,29 @@ export function ScholarshipModuleView({
       } catch {
         setUiMetaMap({})
       }
-      deletedDemoIdsRef.current = []
     } else {
       const demoState = loadDemoScholarshipState()
+      setDirectory(DEMO_DIRECTORY)
       setModuleRecords(demoState.records)
       deletedDemoIdsRef.current = demoState.deletedIds
       setUiMetaMap(loadDemoUiMeta())
+      setLoadError(null)
     }
     setSearchTerm('')
     setStatusFilter('All')
     setSelectedRecord(null)
     setIsAddModalOpen(false)
     setFormError(null)
-  }, [record.id, isRealUser])
+  }, [record.id, effectiveIsRealUser, effectiveToken])
 
-  const persistRealRecords = (updatedModuleList: RecordDetail[]) => {
-    if (!isRealUser) return
-    try {
-      const stored = localStorage.getItem('pu_real_records')
-      const all: RecordDetail[] = stored ? JSON.parse(stored) : []
-      const others = all.filter((r) => r.type_id !== 6)
-      localStorage.setItem('pu_real_records', JSON.stringify([...updatedModuleList, ...others]))
-      window.dispatchEvent(new Event('pu_records_changed'))
-    } catch {}
-  }
-
-  const persistDemoRecords = (updatedModuleList: RecordDetail[], deletedIds: string[]) => {
-    if (isRealUser || typeof window === 'undefined') return
+  const persistDemoRecords = (updatedModuleList: RecordDetail[], deletedIds = deletedDemoIdsRef.current) => {
+    if (effectiveIsRealUser || typeof window === 'undefined') return
     try {
       window.localStorage.setItem(
         DEMO_RECORDS_STORAGE_KEY,
         JSON.stringify({ records: updatedModuleList, deletedIds })
       )
     } catch {}
-  }
-
-  const persistRecords = (updatedModuleList: RecordDetail[], deletedIds = deletedDemoIdsRef.current) => {
-    if (isRealUser) {
-      persistRealRecords(updatedModuleList)
-    } else {
-      persistDemoRecords(updatedModuleList, deletedIds)
-    }
   }
 
   const persistUiMeta = (updatedMeta: Record<string, ScholarshipUiMeta>) => {
@@ -335,57 +428,156 @@ export function ScholarshipModuleView({
     [record.columns]
   )
 
-  const handleVerify = (recId: string) => {
-    const updated = moduleRecords.map((r) =>
-      r.id === recId ? { ...r, status: 'Verified' as const } : r
-    )
-    setModuleRecords(updated)
-    persistRecords(updated)
-    if (selectedRecord?.id === recId) {
-      setSelectedRecord((prev) => (prev ? { ...prev, status: 'Verified' as const } : null))
-    }
-    setToastMessage('Record marked as Verified by IQAC Coordinator.')
+  const openAddModal = () => {
+    setFormError(null)
+    syncMasterDefaults(directory)
+    setIsAddModalOpen(true)
   }
 
-  const handleReject = (recId: string) => {
+  const handleDownloadEvidence = async (rec: RecordDetail) => {
+    if (!rec.evidence) return
+    if (!effectiveIsRealUser) {
+      if (rec.proof) window.open(rec.proof, '_blank', 'noreferrer')
+      return
+    }
+    if (!effectiveToken) {
+      setToastMessage('Authentication token missing. Please sign in again.')
+      return
+    }
+    try {
+      const response = await apiResponse(`/api/records/${rec.id}/evidence`, effectiveToken)
+      downloadFile(await response.blob(), rec.evidence.filename)
+    } catch (err) {
+      setToastMessage(errorMessage(err))
+    }
+  }
+
+  const handleVerify = async (recId: string) => {
+    if (!effectiveIsRealUser) {
+      const updated = moduleRecords.map((r) =>
+        r.id === recId ? { ...r, status: 'Verified' as const } : r
+      )
+      setModuleRecords(updated)
+      persistDemoRecords(updated)
+      if (selectedRecord?.id === recId) {
+        setSelectedRecord((prev) => (prev ? { ...prev, status: 'Verified' as const } : null))
+      }
+      setToastMessage('Record marked as Verified by IQAC Coordinator.')
+      return
+    }
+
+    if (!effectiveToken) {
+      setToastMessage('Authentication token missing. Please sign in again.')
+      return
+    }
+
+    try {
+      await api(`/api/records/${recId}/verify`, effectiveToken, { method: 'POST' })
+      await loadRealScholarshipRecords(effectiveToken)
+      setToastMessage('Record marked as Verified.')
+    } catch (err) {
+      setToastMessage(errorMessage(err))
+    }
+  }
+
+  const handleReject = async (recId: string) => {
     const reason = window.prompt(
       'Enter rejection remark/observation for this record:',
       'Please attach supporting verification certificate.'
     )
     if (reason === null) return
+    if (!reason.trim()) {
+      setToastMessage('A rejection reason is required.')
+      return
+    }
 
-    const updated = moduleRecords.map((r) =>
-      r.id === recId ? { ...r, status: 'Rejected' as const, remarks: reason } : r
-    )
-    setModuleRecords(updated)
-    persistRecords(updated)
-    if (selectedRecord?.id === recId) {
-      setSelectedRecord((prev) =>
-        prev ? { ...prev, status: 'Rejected' as const, remarks: reason } : null
+    if (!effectiveIsRealUser) {
+      const updated = moduleRecords.map((r) =>
+        r.id === recId ? { ...r, status: 'Rejected' as const, remarks: reason } : r
       )
+      setModuleRecords(updated)
+      persistDemoRecords(updated)
+      if (selectedRecord?.id === recId) {
+        setSelectedRecord((prev) =>
+          prev ? { ...prev, status: 'Rejected' as const, remarks: reason } : null
+        )
+      }
+      setToastMessage('Record status updated to Rejected with remark.')
+      return
     }
-    setToastMessage('Record status updated to Rejected with remark.')
+
+    if (!effectiveToken) {
+      setToastMessage('Authentication token missing. Please sign in again.')
+      return
+    }
+
+    try {
+      await api(`/api/records/${recId}/reject`, effectiveToken, {
+        method: 'POST',
+        body: JSON.stringify({ reason: reason.trim() }),
+      })
+      await loadRealScholarshipRecords(effectiveToken)
+      setToastMessage('Record returned to Draft with rejection reason.')
+    } catch (err) {
+      setToastMessage(errorMessage(err))
+    }
   }
 
-  const handleDelete = (recId: string) => {
-    if (!window.confirm('Are you sure you want to delete this record?')) return
-    const updated = moduleRecords.filter((r) => r.id !== recId)
-    if (!isRealUser && !deletedDemoIdsRef.current.includes(recId)) {
-      deletedDemoIdsRef.current = [...deletedDemoIdsRef.current, recId]
+  const handleDelete = async (recId: string) => {
+    if (!effectiveIsRealUser) {
+      if (!window.confirm('Are you sure you want to delete this record?')) return
+      const updated = moduleRecords.filter((r) => r.id !== recId)
+      if (!deletedDemoIdsRef.current.includes(recId)) {
+        deletedDemoIdsRef.current = [...deletedDemoIdsRef.current, recId]
+      }
+      setModuleRecords(updated)
+      persistDemoRecords(updated, deletedDemoIdsRef.current)
+
+      const nextMeta = { ...uiMetaMap }
+      delete nextMeta[recId]
+      setUiMetaMap(nextMeta)
+      persistUiMeta(nextMeta)
+
+      if (selectedRecord?.id === recId) setSelectedRecord(null)
+      setToastMessage('Record removed from module.')
+      return
     }
-    setModuleRecords(updated)
-    persistRecords(updated, deletedDemoIdsRef.current)
 
-    const nextMeta = { ...uiMetaMap }
-    delete nextMeta[recId]
-    setUiMetaMap(nextMeta)
-    persistUiMeta(nextMeta)
+    const reason = window.prompt(
+      'Enter reason for deleting this draft record:',
+      'Duplicate or incorrect entry'
+    )
+    if (reason === null) return
+    if (!reason.trim()) {
+      setToastMessage('A deletion reason is required.')
+      return
+    }
 
-    if (selectedRecord?.id === recId) setSelectedRecord(null)
-    setToastMessage('Record removed from module.')
+    if (!effectiveToken) {
+      setToastMessage('Authentication token missing. Please sign in again.')
+      return
+    }
+
+    try {
+      await api(`/api/records/${recId}`, effectiveToken, {
+        method: 'DELETE',
+        body: JSON.stringify({ reason: reason.trim() }),
+      })
+      await loadRealScholarshipRecords(effectiveToken)
+
+      const nextMeta = { ...uiMetaMap }
+      delete nextMeta[recId]
+      setUiMetaMap(nextMeta)
+      persistUiMeta(nextMeta)
+
+      if (selectedRecord?.id === recId) setSelectedRecord(null)
+      setToastMessage('Draft record deleted from backend.')
+    } catch (err) {
+      setToastMessage(errorMessage(err))
+    }
   }
 
-  const handleAddSubmit = (e: FormEvent<HTMLFormElement>) => {
+  const handleAddSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
     setFormError(null)
     const formData = new FormData(e.currentTarget)
@@ -423,56 +615,182 @@ export function ScholarshipModuleView({
       }
     }
 
+    const proofUrl = String(formData.get('proof_url') || '').trim()
+    if (proofUrl) {
+      try {
+        const parsedUrl = new URL(proofUrl)
+        if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
+          setFormError('Proof link must use http:// or https://.')
+          return
+        }
+      } catch {
+        setFormError('Proof link must be a valid absolute URL (e.g. https://...).')
+        return
+      }
+    }
+
+    const evidenceInput = formData.get('evidence_file')
+    const evidenceFile =
+      evidenceInput instanceof File && evidenceInput.size > 0 ? evidenceInput : null
+    const evidenceMimeType = evidenceFile ? resolveEvidenceMimeType(evidenceFile) : ''
+
+    if (evidenceFile) {
+      if (evidenceFile.size > MAX_EVIDENCE_BYTES) {
+        setFormError('Evidence file must be 3 MB or smaller.')
+        return
+      }
+      if (!ALLOWED_EVIDENCE_TYPES.has(evidenceMimeType)) {
+        setFormError('Evidence file must be a PDF, PNG, JPEG, or plain-text file.')
+        return
+      }
+    }
+
     const genderRequired = String(formData.get('gender_required') || '').trim()
     const eligibilityCategory = String(formData.get('eligibility_category') || '').trim()
 
-    const proofFile = String(formData.get('proof_file') || '').trim()
     const statusVal = (formData.get('status') as 'Submitted' | 'Draft') || 'Submitted'
-    const remarksVal = String(formData.get('remarks') || '')
-    const deptVal = String(formData.get('department') || 'Computer Engineering (COMP)')
-    const progVal = String(formData.get('programme') || 'B.Tech Computer Engineering')
+    const remarksVal = String(formData.get('remarks') || '').trim()
 
-    const newId = `rec-sch-${Date.now()}`
-    const newRecord: RecordDetail = {
-      id: newId,
-      type_id: 6,
-      type_name: record.name,
-      academic_year_id: 1,
-      academic_year: activeAcademicYear || 'AY 2025-26',
-      school_id: userStaff?.school_id || 1,
-      school: 'School of Engineering',
-      department_id: userStaff?.department_id || 1,
-      department: deptVal,
-      programme_id: 1,
-      programme: progVal,
-      status: statusVal,
-      actions: ['view', 'export'],
-      proof: proofFile ? `https://pillai.edu.in/evidence/${proofFile}` : null,
-      remarks: remarksVal,
-      can_see_restricted: true,
-      evidence: proofFile ? { filename: proofFile } : null,
-      links: [],
-      details: newDetails,
-    }
+    const deptId = Number(formData.get('department_id')) || selectedDepartmentId || getDefaultDepartmentId(directory)
+    const matchedDept = directory.departments.find((d) => d.id === deptId)
+    const matchedSchool = matchedDept
+      ? directory.schools.find((s) => s.id === matchedDept.school_id)
+      : undefined
+    const progIdRaw = String(formData.get('programme_id') || '').trim()
+    const progId = progIdRaw ? Number(progIdRaw) : null
+    const matchedProg = progId ? directory.programmes.find((p) => p.id === progId) : undefined
+    const matchedYear =
+      directory.years.find((y) => normalizeAcademicYear(y.label) === activeAcademicYear) ||
+      directory.years.find((y) => y.is_current) ||
+      directory.years[0]
 
-    const updated = [newRecord, ...moduleRecords.filter((r) => r.id !== newId)]
-    setModuleRecords(updated)
-    persistRecords(updated)
-
-    if (genderRequired || eligibilityCategory) {
-      const nextMeta: Record<string, ScholarshipUiMeta> = {
-        ...uiMetaMap,
-        [newId]: {
-          gender_required: genderRequired || 'All',
-          eligibility_category: eligibilityCategory || 'All',
-        },
+    if (!effectiveIsRealUser) {
+      const newId = `rec-sch-${Date.now()}`
+      const newRecord: RecordDetail = {
+        id: newId,
+        type_id: 6,
+        type_name: record.name,
+        academic_year_id: matchedYear?.id || 1,
+        academic_year: matchedYear?.label || activeAcademicYear || 'AY 2025-26',
+        school_id: matchedDept?.school_id || userStaff?.school_id || 1,
+        school: matchedSchool?.name || 'School of Engineering',
+        department_id: matchedDept?.id || userStaff?.department_id || 1,
+        department: matchedDept?.name || 'Computer Engineering (COMP)',
+        programme_id: matchedProg?.id ?? null,
+        programme: matchedProg?.name,
+        status: statusVal,
+        actions: ['view', 'export'],
+        proof: proofUrl || null,
+        remarks: remarksVal,
+        can_see_restricted: true,
+        evidence: evidenceFile ? { filename: evidenceFile.name } : null,
+        links: [],
+        details: newDetails,
       }
-      setUiMetaMap(nextMeta)
-      persistUiMeta(nextMeta)
+
+      const updated = [newRecord, ...moduleRecords.filter((r) => r.id !== newId)]
+      setModuleRecords(updated)
+      persistDemoRecords(updated)
+
+      if (genderRequired || eligibilityCategory) {
+        const nextMeta: Record<string, ScholarshipUiMeta> = {
+          ...uiMetaMap,
+          [newId]: {
+            gender_required: genderRequired || 'All',
+            eligibility_category: eligibilityCategory || 'All',
+          },
+        }
+        setUiMetaMap(nextMeta)
+        persistUiMeta(nextMeta)
+      }
+
+      setIsAddModalOpen(false)
+      setToastMessage(`New record added successfully to ${record.name}.`)
+      return
     }
 
-    setIsAddModalOpen(false)
-    setToastMessage(`New record added successfully to ${record.name}.`)
+    if (!effectiveToken) {
+      setFormError('Your session token is missing. Please sign in again.')
+      return
+    }
+
+    if (!matchedYear?.id || !matchedDept?.id || !matchedDept.school_id) {
+      setFormError('Academic year, school, or department could not be resolved from directory.')
+      return
+    }
+
+    setIsSubmitting(true)
+    try {
+      const created = await api<RecordRow>('/api/records', effectiveToken, {
+        method: 'POST',
+        body: JSON.stringify({
+          type_id: 6,
+          academic_year_id: matchedYear.id,
+          school_id: matchedDept.school_id,
+          department_id: matchedDept.id,
+          programme_id: progId,
+          proof: proofUrl || null,
+          remarks: remarksVal || null,
+          details: newDetails,
+        }),
+      })
+
+      if (genderRequired || eligibilityCategory) {
+        const nextMeta: Record<string, ScholarshipUiMeta> = {
+          ...uiMetaMap,
+          [created.id]: {
+            gender_required: genderRequired || 'All',
+            eligibility_category: eligibilityCategory || 'All',
+          },
+        }
+        setUiMetaMap(nextMeta)
+        persistUiMeta(nextMeta)
+      }
+
+      if (evidenceFile) {
+        try {
+          const contentBase64 = await fileToBase64(evidenceFile)
+          await api(`/api/records/${created.id}/evidence`, effectiveToken, {
+            method: 'PUT',
+            body: JSON.stringify({
+              filename: evidenceFile.name,
+              content_type: evidenceMimeType,
+              content_base64: contentBase64,
+            }),
+          })
+        } catch (uploadErr) {
+          await loadRealScholarshipRecords(effectiveToken)
+          setFormError(
+            `Record was saved as Draft, but evidence upload failed: ${errorMessage(uploadErr)}`
+          )
+          return
+        }
+      }
+
+      if (statusVal === 'Submitted') {
+        try {
+          await api(`/api/records/${created.id}/submit`, effectiveToken, { method: 'POST' })
+        } catch (submitErr) {
+          await loadRealScholarshipRecords(effectiveToken)
+          setFormError(
+            `Record was saved as Draft, but submission failed: ${errorMessage(submitErr)}`
+          )
+          return
+        }
+      }
+
+      await loadRealScholarshipRecords(effectiveToken)
+      setIsAddModalOpen(false)
+      setToastMessage(
+        statusVal === 'Submitted'
+          ? 'Scholarship record created and submitted for verification.'
+          : 'Scholarship draft saved to backend.'
+      )
+    } catch (err) {
+      setFormError(errorMessage(err))
+    } finally {
+      setIsSubmitting(false)
+    }
   }
 
   const handleExportCsv = () => {
@@ -572,10 +890,7 @@ export function ScholarshipModuleView({
         <div className="module-view-hero-actions flex items-center gap-2">
           <button
             type="button"
-            onClick={() => {
-              setFormError(null)
-              setIsAddModalOpen(true)
-            }}
+            onClick={openAddModal}
             className="report-btn-primary flex items-center gap-1.5"
             title="Add a new scholarship record"
           >
@@ -619,6 +934,27 @@ export function ScholarshipModuleView({
       <div className="module-view-content">
         {activeTab === 'records' && (
           <div className="flex flex-col gap-3">
+            {loadError && (
+              <div
+                className="p-3 bg-red-50 border border-red-200 rounded-md text-xs font-medium text-red-800 flex items-center justify-between gap-2"
+                role="alert"
+              >
+                <span className="flex items-center gap-1.5">
+                  <AlertCircle size={14} />
+                  <span>Failed to load scholarship records: {loadError}</span>
+                </span>
+                {effectiveIsRealUser && effectiveToken && (
+                  <button
+                    type="button"
+                    onClick={() => void loadRealScholarshipRecords(effectiveToken)}
+                    className="underline font-bold"
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* Control Bar */}
             <div className="module-view-controls flex-wrap">
               <div className="module-search-wrapper">
@@ -723,16 +1059,26 @@ export function ScholarshipModuleView({
                               </span>
                             </td>
                             <td>
-                              {row.proof ? (
+                              {row.evidence ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDownloadEvidence(row)}
+                                  className="module-proof-link"
+                                  title={row.evidence.filename}
+                                >
+                                  <FileText size={12} />
+                                  <span>{row.evidence.filename}</span>
+                                </button>
+                              ) : row.proof ? (
                                 <a
                                   href={row.proof}
                                   target="_blank"
                                   rel="noreferrer"
                                   className="module-proof-link"
-                                  title={row.evidence?.filename || 'Evidence File'}
+                                  title={row.proof}
                                 >
                                   <FileText size={12} />
-                                  <span>{row.evidence?.filename || 'Proof Document'}</span>
+                                  <span>Proof Link</span>
                                 </a>
                               ) : (
                                 <span className="module-proof-missing">
@@ -805,6 +1151,16 @@ export function ScholarshipModuleView({
                           </tr>
                         )
                       })
+                    ) : isLoadingRecords ? (
+                      <tr>
+                        <td colSpan={12}>
+                          <div className="module-empty-state">
+                            <Clock className="module-empty-icon" size={28} />
+                            <h3 className="font-semibold text-gray-700 mb-1">Loading scholarship records...</h3>
+                            <p className="text-xs text-gray-500">Fetching records from backend.</p>
+                          </div>
+                        </td>
+                      </tr>
                     ) : (
                       <tr>
                         <td colSpan={12}>
@@ -818,10 +1174,7 @@ export function ScholarshipModuleView({
                             </p>
                             <button
                               type="button"
-                              onClick={() => {
-                                setFormError(null)
-                                setIsAddModalOpen(true)
-                              }}
+                              onClick={openAddModal}
                               className="report-btn-primary inline-flex items-center gap-1.5"
                             >
                               <Plus size={14} />
@@ -883,7 +1236,7 @@ export function ScholarshipModuleView({
               </button>
             </div>
 
-            <form onSubmit={handleAddSubmit} className="flex flex-col flex-1 overflow-hidden">
+            <form onSubmit={handleAddSubmit} noValidate className="flex flex-col flex-1 overflow-hidden">
               <div className="module-modal-body">
                 {formError && (
                   <div
@@ -898,21 +1251,41 @@ export function ScholarshipModuleView({
                 <div className="module-form-grid">
                   <div className="module-form-group">
                     <label className="module-form-label">Department</label>
-                    <select name="department" className="module-form-select" defaultValue="Computer Engineering (COMP)">
-                      <option value="Computer Engineering (COMP)">Computer Engineering (COMP)</option>
-                      <option value="Information Technology (IT)">Information Technology (IT)</option>
-                      <option value="Mechanical Engineering (MECH)">Mechanical Engineering (MECH)</option>
-                      <option value="Management Studies (MBA)">Management Studies (MBA)</option>
+                    <select
+                      name="department_id"
+                      className="module-form-select"
+                      value={selectedDepartmentId || ''}
+                      onChange={(e) => {
+                        const nextDeptId = Number(e.target.value)
+                        setSelectedDepartmentId(nextDeptId)
+                        const nextProg = directory.programmes.find((p) => p.department_id === nextDeptId)
+                        setSelectedProgrammeId(nextProg ? String(nextProg.id) : '')
+                      }}
+                    >
+                      {directory.departments.map((dept) => (
+                        <option key={dept.id} value={dept.id}>
+                          {dept.name}
+                        </option>
+                      ))}
                     </select>
                   </div>
 
                   <div className="module-form-group">
                     <label className="module-form-label">Programme</label>
-                    <select name="programme" className="module-form-select" defaultValue="B.Tech Computer Engineering">
-                      <option value="B.Tech Computer Engineering">B.Tech Computer Engineering</option>
-                      <option value="M.Tech Computer Engineering">M.Tech Computer Engineering</option>
-                      <option value="B.Tech Information Technology">B.Tech Information Technology</option>
-                      <option value="MBA General">MBA General</option>
+                    <select
+                      name="programme_id"
+                      className="module-form-select"
+                      value={selectedProgrammeId}
+                      onChange={(e) => setSelectedProgrammeId(e.target.value)}
+                    >
+                      <option value="">None / Not Applicable</option>
+                      {directory.programmes
+                        .filter((prog) => prog.department_id === selectedDepartmentId)
+                        .map((prog) => (
+                          <option key={prog.id} value={prog.id}>
+                            {prog.name}
+                          </option>
+                        ))}
                     </select>
                   </div>
 
@@ -1068,12 +1441,21 @@ export function ScholarshipModuleView({
                   ))}
 
                   <div className="module-form-group">
-                    <label className="module-form-label">Proof Document Filename (PDF)</label>
+                    <label className="module-form-label">Evidence File (PDF, PNG, JPEG, TXT, max 3 MB)</label>
                     <input
-                      type="text"
-                      name="proof_file"
-                      placeholder="e.g. mahadbt_disbursement_statement.pdf"
-                      defaultValue={`proof_${record.table}_evidence.pdf`}
+                      type="file"
+                      name="evidence_file"
+                      accept="application/pdf,image/png,image/jpeg,text/plain"
+                      className="module-form-input"
+                    />
+                  </div>
+
+                  <div className="module-form-group">
+                    <label className="module-form-label">External Proof URL (Optional)</label>
+                    <input
+                      type="url"
+                      name="proof_url"
+                      placeholder="https://..."
                       className="module-form-input"
                     />
                   </div>
@@ -1101,13 +1483,14 @@ export function ScholarshipModuleView({
               <div className="module-modal-footer">
                 <button
                   type="button"
+                  disabled={isSubmitting}
                   onClick={() => setIsAddModalOpen(false)}
                   className="report-btn-outline"
                 >
                   Cancel
                 </button>
-                <button type="submit" className="report-btn-primary">
-                  Save Record
+                <button type="submit" disabled={isSubmitting} className="report-btn-primary">
+                  {isSubmitting ? 'Saving...' : 'Save Record'}
                 </button>
               </div>
             </form>
@@ -1299,26 +1682,39 @@ export function ScholarshipModuleView({
               </div>
 
               {/* Proof Attachment */}
-              <div className="p-3 bg-red-50/40 border border-red-100 rounded-md mb-3">
-                <span className="text-xs font-bold text-gray-700 block mb-1">Attached Proof Document</span>
-                {selectedRecord.proof ? (
+              <div className="p-3 bg-red-50/40 border border-red-100 rounded-md mb-3 space-y-2">
+                <span className="text-xs font-bold text-gray-700 block">Attached Proof & Evidence</span>
+                {selectedRecord.evidence && (
                   <div className="flex items-center justify-between">
                     <span className="text-xs text-gray-600 flex items-center gap-1.5 font-medium">
                       <FileText size={14} className="text-red-800" />
-                      {selectedRecord.evidence?.filename || 'proof_document.pdf'}
+                      {selectedRecord.evidence.filename}
                     </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleDownloadEvidence(selectedRecord)}
+                      className="text-xs text-red-900 font-bold hover:underline flex items-center gap-1"
+                    >
+                      Download Evidence <ArrowDownToLine size={12} />
+                    </button>
+                  </div>
+                )}
+                {selectedRecord.proof && (
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs text-gray-600 truncate max-w-[70%]">{selectedRecord.proof}</span>
                     <a
                       href={selectedRecord.proof}
                       target="_blank"
                       rel="noreferrer"
                       className="text-xs text-red-900 font-bold hover:underline flex items-center gap-1"
                     >
-                      Open Document <ExternalLink size={12} />
+                      Open Proof Link <ExternalLink size={12} />
                     </a>
                   </div>
-                ) : (
+                )}
+                {!selectedRecord.evidence && !selectedRecord.proof && (
                   <span className="text-xs text-red-700 font-medium flex items-center gap-1">
-                    <AlertCircle size={13} /> No proof attached to this record
+                    <AlertCircle size={13} /> No proof or evidence attached to this record
                   </span>
                 )}
               </div>
