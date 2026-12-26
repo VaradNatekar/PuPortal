@@ -282,16 +282,6 @@ export function PlacementModuleView({
   }
 
   useEffect(() => {
-    console.info('[Placement] Init effect', {
-      isRealUserProp: isRealUser,
-      effectiveIsRealUser,
-      hasToken: Boolean(effectiveToken),
-      tokenMode: !effectiveToken
-        ? 'none'
-        : effectiveToken.startsWith('demo-')
-        ? 'demo'
-        : 'real',
-    })
     if (effectiveIsRealUser) {
       deletedDemoIdsRef.current = []
       if (effectiveToken) {
@@ -592,17 +582,6 @@ export function PlacementModuleView({
       directory.years.find((y) => y.is_current) ||
       directory.years[0]
 
-    console.info('[Placement] handleAddSubmit invoked', {
-      effectiveIsRealUser,
-      hasToken: Boolean(effectiveToken),
-      statusVal,
-      academicYearId: matchedYear?.id ?? null,
-      schoolId: matchedDept?.school_id ?? null,
-      departmentId: matchedDept?.id ?? null,
-      programmeId: progId,
-      hasEvidenceFile: Boolean(evidenceFile),
-    })
-
     if (!effectiveIsRealUser) {
       const newRecord: RecordDetail = {
         id: `demo-plac-${Date.now().toString().slice(-6)}`,
@@ -646,7 +625,6 @@ export function PlacementModuleView({
 
     setIsSubmitting(true)
     try {
-      console.info('[Placement] Calling POST /api/records', { type_id: 2 })
       const created = await api<RecordRow>('/api/records', effectiveToken, {
         method: 'POST',
         body: JSON.stringify({
@@ -660,12 +638,10 @@ export function PlacementModuleView({
           details: newDetails,
         }),
       })
-      console.info('[Placement] POST /api/records succeeded', { id: created.id })
 
       if (evidenceFile) {
         try {
           const contentBase64 = await fileToBase64(evidenceFile)
-          console.info('[Placement] Calling PUT /api/records/{id}/evidence', { id: created.id })
           await api(`/api/records/${created.id}/evidence`, effectiveToken, {
             method: 'PUT',
             body: JSON.stringify({
@@ -685,7 +661,6 @@ export function PlacementModuleView({
 
       if (statusVal === 'Submitted') {
         try {
-          console.info('[Placement] Calling POST /api/records/{id}/submit', { id: created.id })
           await api(`/api/records/${created.id}/submit`, effectiveToken, { method: 'POST' })
         } catch (submitErr) {
           await loadRealPlacementRecords(effectiveToken)
